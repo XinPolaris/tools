@@ -1,15 +1,10 @@
 # -*- coding: utf-8 -*-
 import subprocess
+import re
 from datetime import datetime
 
 
 ADB = "adb"
-
-KEYWORDS = [
-    "FIKS_OS_LINUX",
-    "Fotile_HAL_Service",
-    "tplayer",
-]
 
 PROCESS_TOP_N = 10
 
@@ -60,31 +55,150 @@ def get_meminfo():
     return parse_meminfo(out)
 
 
+def page_size_from_auxv(text):
+    # 按目标设备的辅助向量读取 AT_PAGESZ，兼容 32 位和 64 位字长。
+    words = [int(value) for value in text.split()]
+    for width, reverse in ((1, False), (2, False), (2, True)):
+        if len(words) % (width * 2):
+            continue
+        for index in range(0, len(words), width * 2):
+            key_words = words[index:index + width]
+            value_words = words[index + width:index + width * 2]
+            if reverse:
+                key_words = key_words[::-1]
+                value_words = value_words[::-1]
+            key = sum(value << (32 * part) for part, value in enumerate(key_words))
+            value = sum(value << (32 * part) for part, value in enumerate(value_words))
+            if key == 0:
+                break
+            if key == 6 and 1024 <= value <= 1024 * 1024 and value & (value - 1) == 0:
+                return value
+    raise ValueError("AT_PAGESZ not found")
+
+
+def get_page_size():
+    out, _ = adb_shell("getconf PAGESIZE 2>/dev/null || getconf PAGE_SIZE 2>/dev/null")
+    if out.isdigit():
+        size = int(out)
+        if 1024 <= size <= 1024 * 1024 and size & (size - 1) == 0:
+            return size, "getconf"
+
+    out, _ = adb_shell("hexdump -v -e '1/4 \"%u \"' /proc/self/auxv", timeout=5)
+    try:
+        return page_size_from_auxv(out), "auxv"
+    except ValueError:
+        return None, "page size unavailable"
+
+
+def parse_pagetypeinfo(text, page_size):
+    # 表内数值是各阶空闲块数，必须乘以 2**order，不能直接当作页数相加。
+    orders = None
+    pages_per_block = None
+    block_types = None
+    categories = {}
+    free_zones = {}
+    pageblock_zones = {}
+    for line in text.splitlines():
+        if line.startswith("Page block order:"):
+            pages_per_block = None
+            block_types = None
+            continue
+        if line.startswith("Pages per block:"):
+            value = line.split(":", 1)[1].strip()
+            pages_per_block = int(value) if value.isdigit() and int(value) > 0 else None
+            continue
+        if "Free pages count per migrate type at order" in line:
+            orders = [int(value) for value in re.findall(r"\d+", line.split("order", 1)[1])]
+            block_types = None
+            continue
+        if line.strip().startswith("Number of blocks type"):
+            block_types = line.split("Number of blocks type", 1)[1].split()
+            continue
+        if line.strip().startswith("Number of "):
+            block_types = None
+            continue
+        match = re.match(r"\s*Node\s+(\d+),\s+zone\s+(\S+),\s+type\s+(\S+)\s+(.+)", line)
+        if match is not None and orders is not None:
+            counts = [int(value) for value in match.group(4).split()]
+            if len(counts) != len(orders):
+                raise ValueError("unexpected free-list column count")
+            category = categories.setdefault(match.group(3), {"pages": 0, "blocks": 0, "largest": 0})
+            category["pages"] += sum(count * (1 << order) for order, count in zip(orders, counts))
+            category["blocks"] += sum(counts)
+            category["largest"] = max(
+                category["largest"],
+                max((page_size * (1 << order) for order, count in zip(orders, counts) if count), default=0),
+            )
+            free_zones.setdefault(match.group(3), set()).add((int(match.group(1)), match.group(2)))
+            continue
+        match = re.match(r"\s*Node\s+(\d+),\s+zone\s+(\S+)\s+(.+)", line)
+        if match is not None and block_types and pages_per_block is not None:
+            values = match.group(3).split()
+            if len(values) != len(block_types) or not all(value.isdigit() for value in values):
+                continue
+            # 页块数量与上面的各阶空闲块数量不同，用于估算当前分组的名义容量。
+            pageblock_zones[(int(match.group(1)), match.group(2))] = {
+                name: (int(value), int(value) * pages_per_block)
+                for name, value in zip(block_types, values)
+            }
+    if not categories:
+        raise ValueError("free-list rows not available")
+    for name, category in categories.items():
+        category["pageblocks"] = None
+        category["total_pages"] = None
+        # 每个参与汇总的 zone 都必须提供该类型的总量，避免部分数据被误当成完整总量。
+        if all(name in pageblock_zones.get(zone, {}) for zone in free_zones[name]):
+            category["pageblocks"] = sum(pageblock_zones[zone][name][0] for zone in free_zones[name])
+            category["total_pages"] = sum(pageblock_zones[zone][name][1] for zone in free_zones[name])
+    return categories
+
+
+def get_page_free_info():
+    out, err = adb_shell("cat /proc/pagetypeinfo")
+    if not out:
+        return {"ok": False, "error": err or "pagetypeinfo unavailable"}
+    page_size, source = get_page_size()
+    if page_size is None:
+        return {"ok": False, "error": source}
+    try:
+        categories = parse_pagetypeinfo(out, page_size)
+    except ValueError as error:
+        return {"ok": False, "error": str(error)}
+    return {"ok": True, "page_size": page_size, "source": source, "categories": categories}
+
+
 def get_process_list():
+    # 一个 awk 进程读取全部状态，避免逐进程反复启动 grep、awk 导致超时。
     cmd = r'''
-for pid in /proc/[0-9]*; do
-    [ -r "$pid/status" ] || continue
-
-    p=${pid##*/}
-
-    name=$(grep '^Name:' "$pid/status" | awk '{print $2}')
-    rss=$(grep '^VmRSS:' "$pid/status" | awk '{print $2}')
-    vmsize=$(grep '^VmSize:' "$pid/status" | awk '{print $2}')
-    vmdata=$(grep '^VmData:' "$pid/status" | awk '{print $2}')
-    threads=$(grep '^Threads:' "$pid/status" | awk '{print $2}')
-
-    [ -z "$rss" ] && rss=0
-    [ -z "$vmsize" ] && vmsize=0
-    [ -z "$vmdata" ] && vmdata=0
-    [ -z "$threads" ] && threads=0
-
-    cmdline=$(cat "$pid/cmdline" 2>/dev/null | tr '\0' ' ')
-    [ -z "$cmdline" ] && cmdline="$name"
-
-    echo "$rss|$vmsize|$vmdata|$threads|$p|$name|$cmdline"
-done
+for status in /proc/[0-9]*/status; do
+    printf '%s\n' "$status"
+done | awk '
+{
+    path = $0
+    split(path, parts, "/")
+    pid = parts[3]
+    name = ""
+    rss = -1
+    vmsize = vmdata = threads = 0
+    while ((getline line < path) > 0) {
+        split(line, fields, /[ \t]+/)
+        if (fields[1] == "Name:") { sub(/^Name:[ \t]*/, "", line); name = line }
+        if (fields[1] == "VmRSS:") rss = fields[2]
+        if (fields[1] == "VmSize:") vmsize = fields[2]
+        if (fields[1] == "VmData:") vmdata = fields[2]
+        if (fields[1] == "Threads:") threads = fields[2]
+    }
+    close(path)
+    if (rss < 0) next
+    command_path = "/proc/" pid "/cmdline"
+    command = ""
+    getline command < command_path
+    close(command_path)
+    if (command == "") command = name
+    printf "%d|%d|%d|%d|%s|%s|%s\n", rss, vmsize, vmdata, threads, pid, name, command
+}'
 '''
-    out, _ = adb_shell(cmd, timeout=20)
+    out, err = adb_shell(cmd, timeout=20)
 
     processes = []
 
@@ -94,6 +208,8 @@ done
             continue
 
         rss, vmsize, vmdata, threads, pid, name, cmdline = parts
+        # 在主机端处理 NUL，避免 BusyBox awk 将 NUL 正则当作空表达式。
+        cmdline = cmdline.replace("\x00", " ").strip()
 
         try:
             processes.append({
@@ -108,6 +224,8 @@ done
         except ValueError:
             pass
 
+    if not processes:
+        raise RuntimeError(err or "process snapshot unavailable")
     processes.sort(key=lambda x: x["rss"], reverse=True)
     return processes
 
@@ -174,8 +292,7 @@ def get_dma_buf_info():
 
         parts = s.split()
 
-        # dma-buf object line:
-        # size flags mode count exp_name ino
+        # dma-buf 对象行依次包含 size、flags、mode、count、exp_name、ino。
         if len(parts) >= 6:
             try:
                 size = int(parts[0])
@@ -230,47 +347,77 @@ def print_system(mem, total_rss):
     )
 
     print(
-        "CmaTotal={:.2f}MB  CmaFree={:.2f}MB  ProcessRSS={:.2f}MB".format(
+        "CmaTotal={:.2f}MB  CmaFree={:.2f}MB  ProcessRSS={}".format(
             kb_to_mb(mem.get("CmaTotal", 0)),
             kb_to_mb(mem.get("CmaFree", 0)),
-            kb_to_mb(total_rss),
+            "{:.2f}MB".format(kb_to_mb(total_rss)) if total_rss is not None else "N/A",
         )
     )
     print()
 
 
-def print_key_process(processes):
-    print("========== Key Process ==========")
+def print_page_free(info):
+    print("========== Pages by Migration Type (Pageblock Estimates) ==========")
+    if not info["ok"]:
+        print("[WARN] Free-list snapshot unavailable: {}".format(info["error"]))
+        print()
+        return
 
-    for keyword in KEYWORDS:
-        matched = [
-            p for p in processes
-            if keyword.lower() in p["name"].lower()
-            or keyword.lower() in p["cmdline"].lower()
-        ]
-
-        if not matched:
-            print("{}: not found".format(keyword))
+    print("Page size: {} KiB ({})".format(info["page_size"] // 1024, info["source"]))
+    row_format = "{:<14} {:>10} {:>15} {:>10} {:>12} {:>12} {:>12}"
+    header = row_format.format(
+        "TYPE", "TOTAL_MiB", "NONFREE_EST_MiB", "FREE_MiB", "FREE_PAGES", "FREE_BLOCKS", "LARGEST_KiB"
+    )
+    print(header)
+    print("-" * len(header))
+    categories = info["categories"]
+    names = ["Unmovable", "Movable", "Reclaimable", "CMA", "HighAtomic"]
+    names += sorted(name for name in categories if name not in names)
+    for name in names:
+        category = categories.get(name)
+        if category is None:
+            print(row_format.format(name, "N/A", "N/A", "N/A", "N/A", "N/A", "N/A"))
             continue
+        total_pages = category.get("total_pages")
+        # 总量和空闲量采样可能不同步，出现反向差额时不输出负占用或伪造为零。
+        nonfree_pages = total_pages - category["pages"] if total_pages is not None else None
+        print(row_format.format(
+            name,
+            "{:.2f}".format(bytes_to_mb(total_pages * info["page_size"])) if total_pages is not None else "N/A",
+            "{:.2f}".format(bytes_to_mb(nonfree_pages * info["page_size"]))
+            if nonfree_pages is not None and nonfree_pages >= 0 else "N/A",
+            "{:.2f}".format(bytes_to_mb(category["pages"] * info["page_size"])),
+            category["pages"], category["blocks"], "{:.0f}".format(category["largest"] / 1024.0),
+        ))
 
-        for p in matched:
-            print(
-                "{} PID={} RSS={:.2f}MB VSZ={:.2f}MB DATA={:.2f}MB THR={} CMD={}".format(
-                    p["name"],
-                    p["pid"],
-                    kb_to_mb(p["rss"]),
-                    kb_to_mb(p["vmsize"]),
-                    kb_to_mb(p["vmdata"]),
-                    p["threads"],
-                    p["cmdline"][:60]
-                )
-            )
-
+    if all(category.get("total_pages") is not None for category in categories.values()):
+        print("Pageblock nominal total (all types): {:.2f} MiB".format(
+            bytes_to_mb(sum(category["total_pages"] for category in categories.values()) * info["page_size"])
+        ))
+    else:
+        print("[INFO] Incomplete pageblock totals; affected totals and estimates are N/A.")
+    if any(category.get("total_pages") is not None and category["total_pages"] < category["pages"]
+           for category in categories.values()):
+        print("[INFO] Free pages exceed nominal capacity in some rows; affected estimates are N/A.")
+    if all(name in categories for name in ("Unmovable", "Movable", "Reclaimable")):
+        ordinary_pages = sum(categories[name]["pages"] for name in ("Unmovable", "Movable", "Reclaimable"))
+        print("Ordinary free-list total (U+M+R): {:.2f} MiB".format(bytes_to_mb(ordinary_pages * info["page_size"])))
+    print("Summed across nodes/zones; free buddy lists exclude per-CPU cached pages.")
+    print("TOTAL_MiB = pageblock count * pages per block * page size; nominal capacity may include reserved pages.")
+    print("NONFREE_EST_MiB = TOTAL_MiB - FREE_MiB; includes reserved and per-CPU free pages, not exact allocation usage.")
+    print("Pageblock groups can contain allocations of other types; totals are not directly comparable to MemTotal.")
+    print("Migration types are not fixed-size RAM partitions or allocation guarantees.")
+    print("CMA is already included in MemFree; MemAvailable also estimates reclaimable memory.")
+    print("Largest block is an observed free block, not a guaranteed contiguous allocation.")
     print()
 
 
 def print_process_top(processes):
     print("========== Process Top {} RSS ==========".format(PROCESS_TOP_N))
+    if processes is None:
+        print("Process snapshot unavailable")
+        print()
+        return
     print("{:<6} {:>8} {:>8} {:>8} {:>5} {:<18} {}".format(
         "PID", "RSS_MB", "VSZ_MB", "DATA_MB", "THR", "NAME", "CMD"
     ))
@@ -326,14 +473,14 @@ def print_diagnose(mem, total_rss, dma):
         has_warn = True
 
     if cma_total > 0 and cma_free == 0:
-        print("[WARN] CmaFree = 0，视频/显示/DMA buffer 可能有压力")
+        print("[INFO] CmaFree = 0; movable pages may borrow CMA. Check actual DMA allocation failures.")
         has_warn = True
 
     if sunreclaim > 12 * 1024:
         print("[WARN] SUnreclaim 偏高，内核不可回收内存需要关注")
         has_warn = True
 
-    if total_rss < 60 * 1024 and mem_avail < 25 * 1024:
+    if total_rss is not None and total_rss < 60 * 1024 and mem_avail < 25 * 1024:
         print("[INFO] 进程 RSS 不高但可用内存低，优先怀疑内核/驱动/ION/CMA/dma_buf/显示/视频 buffer")
         has_warn = True
 
@@ -351,18 +498,28 @@ def main():
     if not check_adb():
         return
 
+    # 记录采样开始时间，避免把较慢的进程读取结束时间误作内存快照时间。
+    captured_at = datetime.now()
     mem = get_meminfo()
-    processes = get_process_list()
+    page_free = get_page_free_info()
+    process_error = None
+    try:
+        processes = get_process_list()
+    except RuntimeError as error:
+        processes = None
+        process_error = str(error)
     dma = get_dma_buf_info()
 
-    total_rss = sum(p["rss"] for p in processes)
+    total_rss = sum(p["rss"] for p in processes) if processes is not None else None
 
     print("========== ADB MEM CHECK ==========")
-    print("Time: {}".format(datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+    print("Time: {} (snapshot started)".format(captured_at.strftime("%Y-%m-%d %H:%M:%S")))
     print()
 
     print_system(mem, total_rss)
-    print_key_process(processes)
+    print_page_free(page_free)
+    if process_error:
+        print("[WARN] Process snapshot failed: {}".format(process_error))
     print_process_top(processes)
     print_dma_buf(dma)
     print_diagnose(mem, total_rss, dma)

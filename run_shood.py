@@ -19,7 +19,7 @@ REMOTE_USER = "huangx"
 REMOTE_PASS = "1"
 REMOTE_FILE = "/home/huangx/project/04-ranghood/FIKS_OS_LINUX"
 LOCAL_FILE = r"D:\apk\FIKS_OS_LINUX"
-DEVICE_DIR = "/tmp/"
+DEVICE_DIR = "/mnt/UDISK/"
 PROCESS_NAME = "FIKS_OS_LINUX"
 
 
@@ -113,12 +113,6 @@ def download_from_remote():
         traceback.print_exc()
         pause_exit(1)
         
-def remove_old_log(device_id):
-    print(f"Removing old log on [{device_id}] ...")
-    run_cmd(
-        f'adb -s {device_id} shell "rm -f /tmp/cache/fiks/log.txt"'
-    )
-
 def push_to_device(device_id):
     print(f"Pushing file to device [{device_id}] ...")
     result = run_cmd(f'adb -s {device_id} push "{LOCAL_FILE}" "{DEVICE_DIR}"')
@@ -219,7 +213,6 @@ if __name__ == "__main__":
     try:
         device_id = select_device()
         download_from_remote()
-        remove_old_log(device_id) #清除旧的日志
         push_to_device(device_id)
         kill_old_process(device_id)
         set_executable(device_id)

@@ -10,3 +10,5 @@ recordings/
 local_tts/logs/
 aitalk/captures/
 aitalk/recordings/
+aitalk/sessions/
+capture_*/

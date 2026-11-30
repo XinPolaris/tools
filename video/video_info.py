@@ -3,7 +3,7 @@ import subprocess
 from pathlib import Path
 
 
-VIDEO_DIR = r"D:\apk\navVideo"
+VIDEO_DIR = r"D:\project_linux\04-ranghood\project_app\linux_app_fotile\project\04_hood\res\video"
 
 RECURSIVE = False
 

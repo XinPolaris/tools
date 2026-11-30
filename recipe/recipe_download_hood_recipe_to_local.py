@@ -11,9 +11,9 @@ X_USER = "777777785"
 ACCESS_TOKEN = "fotile_test_2021"
 TIMEOUT = 15
 ROOT_DIR = Path(r"D:\project_linux\04-ranghood-2\project_app\linux_app_fotile\project\04_hood\res\recipe\recipe_data")
-# 180×180 菜谱缩略图使用半径 90 的圆角，生成圆外透明的圆形 PNG。
+# 列表缩略图保留透明圆形 PNG，以支持点击缩放；封面和步骤图使用 JPG。
 OSS_IMAGE_180_PROCESS = "image/resize,m_fixed,h_180,w_180,limit_0/quality,q_50/rotate,0/rounded-corners,r_90/format,png"
-OSS_IMAGE_480_PROCESS = "image/resize,m_fixed,h_480,w_480,limit_0/quality,q_50/rotate,0/rounded-corners,r_4/format,png"
+OSS_IMAGE_480_PROCESS = "image/resize,m_fixed,h_480,w_480,limit_0/quality,q_50/rotate,0/rounded-corners,r_4/format,jpg"
 
 RECIPE_IDS = [
     "6a057607b98e092d8847babc"
@@ -128,7 +128,7 @@ def download_recipe_assets(recipe_id, item, root_dir):
     if images:
         cover_url = images[0]
         download_file(add_oss_process(cover_url, OSS_IMAGE_180_PROCESS), net_pic_dir / f"{recipe_id}.png")
-        download_file(add_oss_process(cover_url, OSS_IMAGE_480_PROCESS), nav_cover_dir / f"{recipe_id}.png")
+        download_file(add_oss_process(cover_url, OSS_IMAGE_480_PROCESS), nav_cover_dir / f"{recipe_id}.jpg")
 
     devices = item.get("devices", [])
     if not devices:
@@ -144,7 +144,10 @@ def download_recipe_assets(recipe_id, item, root_dir):
         if not prompt_url:
             continue
 
-        prompt_name = f"{recipe_id}_{prompt_index}.png"
+        prompt_name = f"{recipe_id}_{prompt_index}.jpg"
+        # 视频菜谱的食材背景与在线缓存同名，图文步骤仍保留索引。
+        if video_url and prompt_index == 0:
+            prompt_name = f"{recipe_id}.jpg"
         download_file(add_oss_process(prompt_url, OSS_IMAGE_480_PROCESS), nav_prompts_dir / prompt_name)
 
 
